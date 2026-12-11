@@ -21,7 +21,10 @@
 
 &{/} {
     zephyr,user {
-        bl-gpios = <&gpio0 32 GPIO_ACTIVE_HIGH>;
+        /* ESP32 GPIO32 is on the gpio1 controller (pins 32-39) as pin 0;
+         * <&gpio0 32> is invalid (gpio0 only has pins 0-31) and
+         * gpio_pin_configure() rejects it with -EINVAL. */
+        bl-gpios = <&gpio1 0 GPIO_ACTIVE_HIGH>;
     };
 
     esp32_mipi_dbi_tft_ili9488 {
@@ -37,9 +40,15 @@
         ili9488: display@0 {
             compatible = "ilitek,ili9488";
             
-            mipi-max-frequency = <30000000>;
+            /* 10 MHz for reliable bring-up over Dupont wires (was 30 MHz);
+             * raise once the panel is stable. */
+            mipi-max-frequency = <10000000>;
             reg = <0>;
             pixel-format = <PANEL_PIXEL_FORMAT_RGB_888>;
+            /* Clear MADCTL BGR bit so the panel follows the selected
+             * RGB_888 format (B,G,R stream). Toggling this property
+             * was bench-verified to invert colours (2026-12-11). */
+            red-blue-swap;
             width = <320>;
             height = <480>;
             rotation = <0>;

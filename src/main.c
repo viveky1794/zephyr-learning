@@ -7,7 +7,7 @@
 /**********************************
 | TFT           | Esp32           |
 |---------------|-----------------|
-| Vcc           | 3v              |
+| Vcc           | 5v / 3.3v       |
 |---------------|-----------------|
 | GND           | GND             |
 |---------------|-----------------|
@@ -63,13 +63,27 @@ static const struct gpio_dt_spec bl_gpio =
 static void backlight_on(void)
 {
 #if DT_NODE_HAS_PROP(USER_NODE, bl_gpios)
+	int ret;
+
 	if (!gpio_is_ready_dt(&bl_gpio)) {
 		printk("Backlight GPIO not ready\n");
 		return;
 	}
 
-	gpio_pin_configure_dt(&bl_gpio, GPIO_OUTPUT_ACTIVE);
-	gpio_pin_set_dt(&bl_gpio, 1);
+	ret = gpio_pin_configure_dt(&bl_gpio, GPIO_OUTPUT_ACTIVE);
+	if (ret != 0) {
+		printk("Backlight GPIO configure failed: %d\n", ret);
+		return;
+	}
+
+	ret = gpio_pin_set_dt(&bl_gpio, 1);
+	if (ret != 0) {
+		printk("Backlight GPIO set failed: %d\n", ret);
+		return;
+	}
+
+	printk("Backlight on (GPIO32 level=%d)\n",
+	       gpio_pin_get_dt(&bl_gpio));
 #endif
 }
 
@@ -77,8 +91,14 @@ int main(void)
 {
 	const struct device *display_dev;
 	struct display_capabilities caps;
+	int ret;
 
 	printk("ILI9488 demo start\n");
+
+	/* Backlight first: independent of display init, and its log line
+	 * proves GPIO32 is actually being driven.
+	 */
+	backlight_on();
 
 	display_dev = DEVICE_DT_GET(DISPLAY_NODE);
 
@@ -87,8 +107,6 @@ int main(void)
 		return -ENODEV;
 	}
 
-	backlight_on();
-    
 	display_get_capabilities(display_dev, &caps);
 
 	printk("Resolution: %ux%u\n",
@@ -96,23 +114,30 @@ int main(void)
 	       caps.y_resolution);
 	printk("Pixel Format: %u\n", caps.current_pixel_format);
 
-	display_blanking_off(display_dev);
+	ret = display_blanking_off(display_dev);
+	if (ret != 0) {
+		printk("Display blanking off failed: %d\n", ret);
+	}
 
 	/*
 	 * Create a solid red screen.
-	 * For RGB888 format:
-	 * R = 0xFF
-	 * G = 0x00
+	 * DT sets red-blue-swap, so the driver clears the panel MADCTL
+	 * BGR bit and the panel follows the selected RGB_888 format:
+	 * Zephyr's documented memory layout is Byte0=B, Byte1=G, Byte2=R
+	 * (same order as the BGR888 image headers). Pure red is therefore:
 	 * B = 0x00
+	 * G = 0x00
+	 * R = 0xFF
+	 * (Verified by experiment: toggling red-blue-swap inverted colours.)
 	 */
-    
+
      /*framebuf is store into RAM (.bss) region */
 	static uint8_t framebuf[320 * 20 * 3];
 
 	for (size_t i = 0; i < sizeof(framebuf); i += 3) {
-		framebuf[i + 0] = 0xFF; /* R */
+		framebuf[i + 0] = 0x00; /* B */
 		framebuf[i + 1] = 0x00; /* G */
-		framebuf[i + 2] = 0x00; /* B */
+		framebuf[i + 2] = 0xFF; /* R */
 	}
    
 	struct display_buffer_descriptor desc = {
@@ -123,8 +148,13 @@ int main(void)
 	};
     
 	for (uint16_t y = 0; y < 480; y += 20) {
-		display_write(display_dev, 0, y,
-			      &desc, framebuf);
+		ret = display_write(display_dev, 0, y,
+				    &desc, framebuf);
+		if (ret != 0) {
+			printk("Red strip write failed at y=%u: %d\n",
+			       y, ret);
+			break;
+		}
 	}
 
 	printk("Red screen displayed\n");
@@ -138,7 +168,12 @@ int main(void)
 		.pitch    = IMAGE_WIDTH,
 	};
 
-	display_write(display_dev, 0, 0, &desc_image, image_bgr888);
+	ret = display_write(display_dev, 0, 0, &desc_image, image_bgr888);
+	if (ret != 0) {
+		printk("Image write failed: %d\n", ret);
+	} else {
+		printk("Image displayed\n");
+	}
 
 	while (1) {
 		k_sleep(K_SECONDS(1));
