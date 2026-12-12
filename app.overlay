@@ -42,7 +42,7 @@
             
             /* 10 MHz for reliable bring-up over Dupont wires (was 30 MHz);
              * raise once the panel is stable. */
-            mipi-max-frequency = <10000000>;
+            mipi-max-frequency = <30000000>;
             reg = <0>;
             pixel-format = <PANEL_PIXEL_FORMAT_RGB_888>;
             /* Clear MADCTL BGR bit so the panel follows the selected
