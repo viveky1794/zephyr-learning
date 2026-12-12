@@ -49,6 +49,7 @@
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/display.h>
 #include "watch_face_320x480_bgr888.h"
+#include "digital_font_bgr888.h"
 
 /* Backlight GPIO from zephyr,user */
 #define USER_NODE DT_PATH(zephyr_user)
@@ -422,6 +423,48 @@ static bool angles_close(float a, float b, float tol_deg)
 	return diff < tol_deg;
 }
 
+/*
+ * Digital hh:mm:ss readout in the free band below the dial
+ * (band y=390..479, glyphs 36x54 at y=408). Glyph tiles live in
+ * flash (digital_glyphs_bgr888 atlas: 0-9, colon last) and are
+ * sent directly from flash - no RAM buffer. The tile background
+ * matches the face band colour, so tiles blend into the band.
+ */
+#define DIGITAL_TIME_Y 408
+
+static int draw_digital_time(const struct device *display_dev,
+			     uint32_t hour, uint32_t minute, uint32_t second)
+{
+	const uint8_t idx[8] = {
+		hour / 10, hour % 10, DIGITAL_GLYPH_COLON,
+		minute / 10, minute % 10, DIGITAL_GLYPH_COLON,
+		second / 10, second % 10,
+	};
+	const int16_t x_start =
+		(WATCH_FACE_WIDTH - 8 * DIGITAL_GLYPH_WIDTH) / 2;
+
+	for (int i = 0; i < 8; i++) {
+		struct display_buffer_descriptor desc = {
+			.buf_size = (size_t)DIGITAL_GLYPH_WIDTH *
+				DIGITAL_GLYPH_HEIGHT * WATCH_FACE_BPP,
+			.width = DIGITAL_GLYPH_WIDTH,
+			.height = DIGITAL_GLYPH_HEIGHT,
+			.pitch = DIGITAL_GLYPH_WIDTH,
+		};
+		const uint8_t *glyph = &digital_glyphs_bgr888[
+			(size_t)idx[i] * DIGITAL_GLYPH_WIDTH *
+			DIGITAL_GLYPH_HEIGHT * WATCH_FACE_BPP];
+		int ret = display_write(display_dev,
+					x_start + i * DIGITAL_GLYPH_WIDTH,
+					DIGITAL_TIME_Y, &desc, glyph);
+
+		if (ret != 0) {
+			return ret;
+		}
+	}
+	return 0;
+}
+
 int show_color(const struct device *display_dev) {
 	/*
 	 * Create a solid red screen.
@@ -514,17 +557,19 @@ int main(void)
 	}
 
 	/*
-	 * Stage 2 watch loop: software clock starting at 10:10:30,
-	 * ticking once per second. The face and the hour/minute hands
-	 * are drawn only once - they barely move each second. Every
-	 * tick only the old second hand is erased (face pixels stamped
-	 * back over it from flash) and the new second hand drawn.
-	 * Hour/minute are redrawn only when the minute changes, or
-	 * if the old second hand overlapped them and erasing it
-	 * stamped over parts of them. The sleep is shortened by the
-	 * drawing time so ticks stay at 1.00 s intervals.
+	 * Stopwatch loop: elapsed time starts at 00:00:00 and ticks
+	 * up once per second (touch START/STOP/RESET comes next).
+	 * The face and the hour/minute hands are drawn only once -
+	 * they barely move each second. Every tick only the old
+	 * second hand is erased (face pixels stamped back over it
+	 * from flash) and the new second hand drawn, plus the digital
+	 * hh:mm:ss readout below the dial. Hour/minute are redrawn
+	 * only when the minute changes, or if the old second hand
+	 * overlapped them and erasing it stamped over parts of them.
+	 * The sleep is shortened by the drawing time so ticks stay
+	 * at 1.00 s intervals.
 	 */
-	uint32_t hour = 10, minute = 10, second = 30;
+	uint32_t hour = 0, minute = 0, second = 0;
 
 	ret = draw_image_from_flash(display_dev, watch_face_bgr888,
 				    WATCH_FACE_WIDTH, WATCH_FACE_HEIGHT,
@@ -536,6 +581,11 @@ int main(void)
 	ret = draw_hands(display_dev, hour, minute, second);
 	if (ret != 0) {
 		printk("Hands write failed: %d\n", ret);
+	}
+
+	ret = draw_digital_time(display_dev, hour, minute, second);
+	if (ret != 0) {
+		printk("Digital write failed: %d\n", ret);
 	}
 
 	printk("%02u:%02u:%02u\n", hour, minute, second);
@@ -623,6 +673,11 @@ int main(void)
 
 		if (ret != 0) {
 			printk("Hands update failed: %d\n", ret);
+		}
+
+		ret = draw_digital_time(display_dev, hour, minute, second);
+		if (ret != 0) {
+			printk("Digital write failed: %d\n", ret);
 		}
 
 		printk("%02u:%02u:%02u\n", hour, minute, second);
