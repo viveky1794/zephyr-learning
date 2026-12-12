@@ -98,7 +98,7 @@ static void backlight_on(void)
  * Once drawn, nothing image-related exists in RAM.
  * Call this whenever the image is needed, from anywhere.
  */
-#define IMAGE_STRIP_HEIGHT 20
+#define IMAGE_STRIP_HEIGHT 40
 
 static int draw_image_from_flash(const struct device *display_dev,
 				 const unsigned char *image,
@@ -133,6 +133,65 @@ static int draw_image_from_flash(const struct device *display_dev,
 	return 0;
 }
 
+int show_color(const struct device *display_dev) {
+	/*
+	 * Create a solid red screen.
+	 * DT sets red-blue-swap, so the driver clears the panel MADCTL
+	 * BGR bit and the panel follows the selected RGB_888 format:
+	 * Zephyr's documented memory layout is Byte0=B, Byte1=G, Byte2=R
+	 * (same order as the BGR888 image headers). Pure red is therefore:
+	 * B = 0x00
+	 * G = 0x00
+	 * R = 0xFF
+	 * (Verified by experiment: toggling red-blue-swap inverted colours.)
+	 */
+
+	/* Two pixels at a time, stored in RAM (.bss) region.
+	 * Fill the screen two pixels at a time, left to right,
+	 * top to bottom, with a 50 ms gap after every write.
+	 * Note: (320 * 480 / 2) * 50 ms is about 1.07 hours for
+	 * the full screen.
+	 */
+	static uint8_t pixelbuf[2 * 3];
+	int ret = 0;
+
+	/* Pixel 1 */
+	pixelbuf[0] = 0x00; /* B */
+	pixelbuf[1] = 0x00; /* G */
+	pixelbuf[2] = 0xFF; /* R */
+	/* Pixel 2 */
+	pixelbuf[3] = 0x00; /* B */
+	pixelbuf[4] = 0x00; /* G */
+	pixelbuf[5] = 0xFF; /* R */
+
+	struct display_buffer_descriptor desc = {
+		.buf_size = sizeof(pixelbuf),
+		.width = 2,
+		.height = 1,
+		.pitch = 2,
+	};
+
+	for (uint16_t y = 0; y < 480; y++) {
+		for (uint16_t x = 0; x < 320; x += 2) {
+			ret = display_write(display_dev, x, y,
+					&desc, pixelbuf);
+			if (ret != 0) {
+				printk("Red 2-pixel write failed at x=%u y=%u: %d\n",
+						x, y, ret);
+				goto red_done;
+			}
+			k_msleep(50);
+		}
+	}
+
+	printk("Red screen displayed\n");
+
+red_done:
+
+	k_sleep(K_SECONDS(3));
+	return ret;
+}
+
 int main(void)
 {
 	const struct device *display_dev;
@@ -164,61 +223,6 @@ int main(void)
 	if (ret != 0) {
 		printk("Display blanking off failed: %d\n", ret);
 	}
-
-	/*
-	 * Create a solid red screen.
-	 * DT sets red-blue-swap, so the driver clears the panel MADCTL
-	 * BGR bit and the panel follows the selected RGB_888 format:
-	 * Zephyr's documented memory layout is Byte0=B, Byte1=G, Byte2=R
-	 * (same order as the BGR888 image headers). Pure red is therefore:
-	 * B = 0x00
-	 * G = 0x00
-	 * R = 0xFF
-	 * (Verified by experiment: toggling red-blue-swap inverted colours.)
-	 */
-
-	/* Two pixels at a time, stored in RAM (.bss) region.
-	 * Fill the screen two pixels at a time, left to right,
-	 * top to bottom, with a 50 ms gap after every write.
-	 * Note: (320 * 480 / 2) * 50 ms is about 1.07 hours for
-	 * the full screen.
-	 */
-	static uint8_t pixelbuf[2 * 3];
-
-	/* Pixel 1 */
-	pixelbuf[0] = 0x00; /* B */
-	pixelbuf[1] = 0x00; /* G */
-	pixelbuf[2] = 0xFF; /* R */
-	/* Pixel 2 */
-	pixelbuf[3] = 0x00; /* B */
-	pixelbuf[4] = 0x00; /* G */
-	pixelbuf[5] = 0xFF; /* R */
-
-	struct display_buffer_descriptor desc = {
-		.buf_size = sizeof(pixelbuf),
-		.width = 2,
-		.height = 1,
-		.pitch = 2,
-	};
-
-	for (uint16_t y = 0; y < 480; y++) {
-		for (uint16_t x = 0; x < 320; x += 2) {
-			ret = display_write(display_dev, x, y,
-					    &desc, pixelbuf);
-			if (ret != 0) {
-				printk("Red 2-pixel write failed at x=%u y=%u: %d\n",
-				       x, y, ret);
-				goto red_done;
-			}
-			k_msleep(50);
-		}
-	}
-
-	printk("Red screen displayed\n");
-
-red_done:
-    
-    k_sleep(K_SECONDS(3));
 
 	/* Image is in flash (.rodata); draw it on demand, strip by strip. */
 	ret = draw_image_from_flash(display_dev, image_bgr888,
