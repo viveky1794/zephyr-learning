@@ -50,6 +50,7 @@
 #include <zephyr/drivers/display.h>
 #include "watch_face_320x480_bgr888.h"
 #include "digital_font_bgr888.h"
+#include "text_font_bgr888.h"
 
 /* Backlight GPIO from zephyr,user */
 #define USER_NODE DT_PATH(zephyr_user)
@@ -424,16 +425,18 @@ static bool angles_close(float a, float b, float tol_deg)
 }
 
 /*
- * Digital hh:mm:ss readout in the free band below the dial
- * (band y=390..479, glyphs 36x54 at y=408). Glyph tiles live in
- * flash (digital_glyphs_bgr888 atlas: 0-9, colon last) and are
- * sent directly from flash - no RAM buffer. The tile background
- * matches the face band colour, so tiles blend into the band.
+ * Digital hh:mm:ss readout. Glyph tiles live in flash
+ * (digital_glyphs_bgr888 atlas: 0-9, colon last) and are sent
+ * directly from flash - no RAM buffer. Tile background matches
+ * the dark band colour (24,24,28 RGB) used by both screens.
+ * On the stopwatch screen the readout is centred at y=213
+ * (STOPWATCH_DIGITAL_Y).
  */
-#define DIGITAL_TIME_Y 408
+#define STOPWATCH_DIGITAL_Y 213
 
 static int draw_digital_time(const struct device *display_dev,
-			     uint32_t hour, uint32_t minute, uint32_t second)
+			     uint32_t hour, uint32_t minute, uint32_t second,
+			     int16_t y)
 {
 	const uint8_t idx[8] = {
 		hour / 10, hour % 10, DIGITAL_GLYPH_COLON,
@@ -456,13 +459,149 @@ static int draw_digital_time(const struct device *display_dev,
 			DIGITAL_GLYPH_HEIGHT * WATCH_FACE_BPP];
 		int ret = display_write(display_dev,
 					x_start + i * DIGITAL_GLYPH_WIDTH,
-					DIGITAL_TIME_Y, &desc, glyph);
+					y, &desc, glyph);
 
 		if (ret != 0) {
 			return ret;
 		}
 	}
 	return 0;
+}
+
+/* Fill a rectangle with a solid BGR colour, one row at a time. */
+static int fill_rect(const struct device *display_dev,
+		     int16_t x, int16_t y, uint16_t w, uint16_t h,
+		     uint8_t b, uint8_t g, uint8_t r)
+{
+	static uint8_t rowbuf[320 * 3];
+
+	for (uint16_t i = 0; i < w; i++) {
+		rowbuf[i * 3 + 0] = b;
+		rowbuf[i * 3 + 1] = g;
+		rowbuf[i * 3 + 2] = r;
+	}
+
+	struct display_buffer_descriptor desc = {
+		.buf_size = (size_t)w * 3,
+		.width = w,
+		.height = 1,
+		.pitch = w,
+	};
+
+	for (uint16_t row = 0; row < h; row++) {
+		int ret = display_write(display_dev, x, y + row, &desc, rowbuf);
+
+		if (ret != 0) {
+			return ret;
+		}
+	}
+	return 0;
+}
+
+/* Draw uppercase text (A-Z and space) from the flash text font. */
+static int draw_text(const struct device *display_dev,
+		     int16_t x, int16_t y, const char *text)
+{
+	for (int i = 0; text[i] != '\0'; i++) {
+		uint8_t idx = (text[i] == ' ') ? TEXT_GLYPH_SPACE :
+			(uint8_t)(text[i] - 'A');
+		struct display_buffer_descriptor desc = {
+			.buf_size = (size_t)TEXT_GLYPH_WIDTH *
+				TEXT_GLYPH_HEIGHT * 3,
+			.width = TEXT_GLYPH_WIDTH,
+			.height = TEXT_GLYPH_HEIGHT,
+			.pitch = TEXT_GLYPH_WIDTH,
+		};
+		const uint8_t *glyph = &text_glyphs_bgr888[
+			(size_t)idx * TEXT_GLYPH_WIDTH * TEXT_GLYPH_HEIGHT * 3];
+		int ret = display_write(display_dev,
+					x + i * TEXT_GLYPH_WIDTH, y,
+					&desc, glyph);
+
+		if (ret != 0) {
+			return ret;
+		}
+	}
+	return 0;
+}
+
+/* Draw a button: filled rectangle (button colour) plus centred label. */
+static int draw_button(const struct device *display_dev,
+		       int16_t x, int16_t y, uint16_t w, uint16_t h,
+		       const char *label)
+{
+	/* Button fill RGB (55,58,64), matching the text glyph background. */
+	int ret = fill_rect(display_dev, x, y, w, h, 64, 58, 55);
+
+	if (ret != 0) {
+		return ret;
+	}
+	int16_t text_w = (int16_t)(strlen(label) * TEXT_GLYPH_WIDTH);
+
+	return draw_text(display_dev, x + (w - text_w) / 2,
+			 y + (h - TEXT_GLYPH_HEIGHT) / 2, label);
+}
+
+/*
+ * Two separate screens: analog watch and digital stopwatch.
+ * Touch switching/buttons come later (pins to be wired/confirmed);
+ * for now screens auto-switch every SCREEN_SWITCH_SECONDS so both
+ * can be seen. Both clocks advance every tick in the background;
+ * only the visible screen is updated/drawn.
+ */
+enum screen_mode {
+	SCREEN_ANALOG,
+	SCREEN_STOPWATCH,
+};
+
+#define SCREEN_SWITCH_SECONDS 10
+
+static int enter_analog_screen(const struct device *display_dev,
+			       uint32_t hour, uint32_t minute, uint32_t second)
+{
+	int ret = draw_image_from_flash(display_dev, watch_face_bgr888,
+					WATCH_FACE_WIDTH, WATCH_FACE_HEIGHT,
+					WATCH_FACE_BPP);
+
+	if (ret != 0) {
+		return ret;
+	}
+	ret = draw_hands(display_dev, hour, minute, second);
+	if (ret != 0) {
+		return ret;
+	}
+	/* MODE button in the free top band (touch handled later). */
+	return draw_button(display_dev, 110, 18, 100, 50, "MODE");
+}
+
+static int enter_stopwatch_screen(const struct device *display_dev,
+				  uint32_t hour, uint32_t minute, uint32_t second)
+{
+	/* Background band colour RGB (24,24,28) = BGR (28,24,24). */
+	int ret = fill_rect(display_dev, 0, 0,
+			    WATCH_FACE_WIDTH, WATCH_FACE_HEIGHT,
+			    28, 24, 24);
+
+	if (ret != 0) {
+		return ret;
+	}
+	ret = draw_button(display_dev, 110, 18, 100, 50, "MODE");
+	if (ret != 0) {
+		return ret;
+	}
+	ret = draw_digital_time(display_dev, hour, minute, second,
+				STOPWATCH_DIGITAL_Y);
+	if (ret != 0) {
+		return ret;
+	}
+	/* Auto-running for now, so the left button reads STOP.
+	 * Touch stage will toggle this label with run state.
+	 */
+	ret = draw_button(display_dev, 16, 340, 136, 64, "STOP");
+	if (ret != 0) {
+		return ret;
+	}
+	return draw_button(display_dev, 168, 340, 136, 64, "RESET");
 }
 
 int show_color(const struct device *display_dev) {
@@ -557,43 +696,37 @@ int main(void)
 	}
 
 	/*
-	 * Stopwatch loop: elapsed time starts at 00:00:00 and ticks
-	 * up once per second (touch START/STOP/RESET comes next).
-	 * The face and the hour/minute hands are drawn only once -
-	 * they barely move each second. Every tick only the old
-	 * second hand is erased (face pixels stamped back over it
-	 * from flash) and the new second hand drawn, plus the digital
-	 * hh:mm:ss readout below the dial. Hour/minute are redrawn
-	 * only when the minute changes, or if the old second hand
-	 * overlapped them and erasing it stamped over parts of them.
-	 * The sleep is shortened by the drawing time so ticks stay
-	 * at 1.00 s intervals.
+	 * Two-screen watch loop, ticking once per second:
+	 *  - Analog screen: software wall clock from 10:10:30.
+	 *    Face/hour/minute drawn once per entry; each tick only
+	 *    the second hand is erased (face stamps from flash) and
+	 *    redrawn. Hour/minute redrawn only at minute rollover
+	 *    or if the erased second hand overlapped them.
+	 *  - Stopwatch screen: digital elapsed hh:mm:ss counting up
+	 *    from 00:00:00 (auto-running until touch arrives).
+	 * Both clocks advance every tick in the background; only the
+	 * visible screen is updated. Screens auto-switch every
+	 * SCREEN_SWITCH_SECONDS until touch MODE buttons are wired.
+	 * Sleep is shortened by drawing time for 1.00 s intervals.
 	 */
-	uint32_t hour = 0, minute = 0, second = 0;
+	uint32_t hour = 10, minute = 10, second = 30;
+	uint32_t sw_hour = 0, sw_minute = 0, sw_second = 0;
+	enum screen_mode screen = SCREEN_ANALOG;
+	uint32_t ticks_on_screen = 0;
 
-	ret = draw_image_from_flash(display_dev, watch_face_bgr888,
-				    WATCH_FACE_WIDTH, WATCH_FACE_HEIGHT,
-				    WATCH_FACE_BPP);
+	ret = enter_analog_screen(display_dev, hour, minute, second);
 	if (ret != 0) {
-		printk("Image write failed: %d\n", ret);
+		printk("Analog screen enter failed: %d\n", ret);
 	}
 
-	ret = draw_hands(display_dev, hour, minute, second);
-	if (ret != 0) {
-		printk("Hands write failed: %d\n", ret);
-	}
-
-	ret = draw_digital_time(display_dev, hour, minute, second);
-	if (ret != 0) {
-		printk("Digital write failed: %d\n", ret);
-	}
-
-	printk("%02u:%02u:%02u\n", hour, minute, second);
+	printk("Analog %02u:%02u:%02u | Stopwatch %02u:%02u:%02u | Screen: Analog\n",
+	       hour, minute, second, sw_hour, sw_minute, sw_second);
 
 	while (1) {
 		int64_t tick_start = k_uptime_get();
 		uint32_t old_hour = hour, old_minute = minute, old_second = second;
 		bool minute_changed = false;
+		bool screen_just_entered = false;
 
 		/* Advance the software clock by one second. */
 		if (++second >= 60) {
@@ -607,7 +740,41 @@ int main(void)
 			}
 		}
 
-		if (minute_changed) {
+		/* Advance the stopwatch elapsed time by one second. */
+		if (++sw_second >= 60) {
+			sw_second = 0;
+			if (++sw_minute >= 60) {
+				sw_minute = 0;
+				if (++sw_hour >= 24) {
+					sw_hour = 0;
+				}
+			}
+		}
+
+		/* Temporary demo switching until touch MODE arrives:
+		 * toggle screens every SCREEN_SWITCH_SECONDS. On entry
+		 * the full screen is drawn, so no partial update below.
+		 */
+		if (++ticks_on_screen >= SCREEN_SWITCH_SECONDS) {
+			ticks_on_screen = 0;
+			screen_just_entered = true;
+			screen = (screen == SCREEN_ANALOG) ?
+				SCREEN_STOPWATCH : SCREEN_ANALOG;
+			if (screen == SCREEN_ANALOG) {
+				ret = enter_analog_screen(display_dev, hour,
+							  minute, second);
+			} else {
+				ret = enter_stopwatch_screen(display_dev, sw_hour,
+							     sw_minute, sw_second);
+			}
+			if (ret != 0) {
+				printk("Screen enter failed: %d\n", ret);
+			}
+		}
+
+		if (screen_just_entered) {
+			/* Full screen already drawn by enter_* above. */
+		} else if (screen == SCREEN_ANALOG && minute_changed) {
 			/* Erase all old hands at their last drawn endpoints
 			 * (exact lines that were drawn), then draw new time.
 			 */
@@ -629,7 +796,7 @@ int main(void)
 			if (ret == 0) {
 				ret = draw_hands(display_dev, hour, minute, second);
 			}
-		} else {
+		} else if (screen == SCREEN_ANALOG) {
 			/* Erase only the old second hand, draw the new one. */
 			ret = erase_thick_line_from_face(display_dev,
 							 WATCH_CENTER_X, WATCH_CENTER_Y,
@@ -669,18 +836,19 @@ int main(void)
 			if (ret == 0) {
 				ret = draw_hub(display_dev);
 			}
+		} else {
+			/* Stopwatch screen: redraw digital elapsed only. */
+			ret = draw_digital_time(display_dev, sw_hour, sw_minute,
+						sw_second, STOPWATCH_DIGITAL_Y);
 		}
 
 		if (ret != 0) {
-			printk("Hands update failed: %d\n", ret);
+			printk("Display update failed: %d\n", ret);
 		}
 
-		ret = draw_digital_time(display_dev, hour, minute, second);
-		if (ret != 0) {
-			printk("Digital write failed: %d\n", ret);
-		}
-
-		printk("%02u:%02u:%02u\n", hour, minute, second);
+		printk("Analog %02u:%02u:%02u | Stopwatch %02u:%02u:%02u | Screen: %s\n",
+		       hour, minute, second, sw_hour, sw_minute, sw_second,
+		       (screen == SCREEN_ANALOG) ? "Analog" : "Stopwatch");
 
 		int64_t elapsed = k_uptime_get() - tick_start;
 
