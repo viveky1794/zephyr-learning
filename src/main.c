@@ -131,33 +131,46 @@ int main(void)
 	 * (Verified by experiment: toggling red-blue-swap inverted colours.)
 	 */
 
-     /*framebuf is store into RAM (.bss) region */
-	static uint8_t framebuf[320 * 20 * 3];
+	/* Two pixels at a time, stored in RAM (.bss) region.
+	 * Fill the screen two pixels at a time, left to right,
+	 * top to bottom, with a 50 ms gap after every write.
+	 * Note: (320 * 480 / 2) * 50 ms is about 1.07 hours for
+	 * the full screen.
+	 */
+	static uint8_t pixelbuf[2 * 3];
 
-	for (size_t i = 0; i < sizeof(framebuf); i += 3) {
-		framebuf[i + 0] = 0x00; /* B */
-		framebuf[i + 1] = 0x00; /* G */
-		framebuf[i + 2] = 0xFF; /* R */
-	}
-   
+	/* Pixel 1 */
+	pixelbuf[0] = 0x00; /* B */
+	pixelbuf[1] = 0x00; /* G */
+	pixelbuf[2] = 0xFF; /* R */
+	/* Pixel 2 */
+	pixelbuf[3] = 0x00; /* B */
+	pixelbuf[4] = 0x00; /* G */
+	pixelbuf[5] = 0xFF; /* R */
+
 	struct display_buffer_descriptor desc = {
-		.buf_size = sizeof(framebuf),
-		.width = 320,
-		.height = 20,
-		.pitch = 320,
+		.buf_size = sizeof(pixelbuf),
+		.width = 2,
+		.height = 1,
+		.pitch = 2,
 	};
-    
-	for (uint16_t y = 0; y < 480; y += 20) {
-		ret = display_write(display_dev, 0, y,
-				    &desc, framebuf);
-		if (ret != 0) {
-			printk("Red strip write failed at y=%u: %d\n",
-			       y, ret);
-			break;
+
+	for (uint16_t y = 0; y < 480; y++) {
+		for (uint16_t x = 0; x < 320; x += 2) {
+			ret = display_write(display_dev, x, y,
+					    &desc, pixelbuf);
+			if (ret != 0) {
+				printk("Red 2-pixel write failed at x=%u y=%u: %d\n",
+				       x, y, ret);
+				goto red_done;
+			}
+			k_msleep(50);
 		}
 	}
 
 	printk("Red screen displayed\n");
+
+red_done:
     
     k_sleep(K_SECONDS(3));
 
