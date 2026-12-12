@@ -87,6 +87,52 @@ static void backlight_on(void)
 #endif
 }
 
+/*
+ * Draw an image that lives in FLASH on demand, with ZERO buffer in RAM.
+ *
+ * The image array is `static const`, so the linker places it in
+ * .rodata in flash (verified in zephyr.map: 0x3f40xxxx, 460800 bytes),
+ * never in RAM. No strip buffer and no memcpy: each strip is sent by
+ * passing a pointer directly into the flash array (image + offset),
+ * and the SPI driver reads the bytes straight from that flash address.
+ * Once drawn, nothing image-related exists in RAM.
+ * Call this whenever the image is needed, from anywhere.
+ */
+#define IMAGE_STRIP_HEIGHT 20
+
+static int draw_image_from_flash(const struct device *display_dev,
+				 const unsigned char *image,
+				 uint16_t width, uint16_t height,
+				 uint16_t bpp)
+{
+	size_t row_bytes = (size_t)width * bpp;
+
+	for (uint16_t y = 0; y < height; y += IMAGE_STRIP_HEIGHT) {
+		uint16_t remaining = height - y;
+		uint16_t strip_h = (remaining < IMAGE_STRIP_HEIGHT) ?
+			remaining : IMAGE_STRIP_HEIGHT;
+
+		struct display_buffer_descriptor desc = {
+			.buf_size = row_bytes * strip_h,
+			.width = width,
+			.height = strip_h,
+			.pitch = width,
+		};
+
+		/* Pointer directly into flash: no RAM buffer, no copy. */
+		int ret = display_write(display_dev, 0, y, &desc,
+					image + (size_t)y * row_bytes);
+
+		if (ret != 0) {
+			printk("Image strip write failed at y=%u: %d\n", y, ret);
+			return ret;
+		}
+	}
+
+	printk("Image displayed\n");
+	return 0;
+}
+
 int main(void)
 {
 	const struct device *display_dev;
@@ -174,18 +220,11 @@ red_done:
     
     k_sleep(K_SECONDS(3));
 
-	struct display_buffer_descriptor desc_image = {
-		.buf_size = sizeof(image_bgr888),
-		.width    = IMAGE_WIDTH,
-		.height   = IMAGE_HEIGHT,
-		.pitch    = IMAGE_WIDTH,
-	};
-
-	ret = display_write(display_dev, 0, 0, &desc_image, image_bgr888);
+	/* Image is in flash (.rodata); draw it on demand, strip by strip. */
+	ret = draw_image_from_flash(display_dev, image_bgr888,
+				    IMAGE_WIDTH, IMAGE_HEIGHT, IMAGE_BPP);
 	if (ret != 0) {
 		printk("Image write failed: %d\n", ret);
-	} else {
-		printk("Image displayed\n");
 	}
 
 	while (1) {
