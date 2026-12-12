@@ -545,17 +545,18 @@ static int draw_button(const struct device *display_dev,
 
 /*
  * Two separate screens: analog watch and digital stopwatch.
- * Touch switching/buttons come later (pins to be wired/confirmed);
- * for now screens auto-switch every SCREEN_SWITCH_SECONDS so both
- * can be seen. Both clocks advance every tick in the background;
- * only the visible screen is updated/drawn.
+ * Both clocks advance every tick in the background; only the
+ * selected screen is updated/drawn. Touch switching/buttons
+ * come later - for now the boot screen is chosen at compile
+ * time with WATCH_START_WITH_ANALOG_SCREEN (1 = analog screen,
+ * 0 = stopwatch screen; change the value and recompile).
  */
 enum screen_mode {
 	SCREEN_ANALOG,
 	SCREEN_STOPWATCH,
 };
 
-#define SCREEN_SWITCH_SECONDS 10
+#define WATCH_START_WITH_ANALOG_SCREEN 1
 
 static int enter_analog_screen(const struct device *display_dev,
 			       uint32_t hour, uint32_t minute, uint32_t second)
@@ -1020,7 +1021,6 @@ static int touch_bitbang_diagnostic_loop(void)
 }
 #endif /* TOUCH_BITBANG_DIAGNOSTIC */
 
-
 int main(void)
 {
 	const struct device *display_dev;
@@ -1087,28 +1087,31 @@ int main(void)
 	 *  - Stopwatch screen: digital elapsed hh:mm:ss counting up
 	 *    from 00:00:00 (auto-running until touch arrives).
 	 * Both clocks advance every tick in the background; only the
-	 * visible screen is updated. Screens auto-switch every
-	 * SCREEN_SWITCH_SECONDS until touch MODE buttons are wired.
+	 * selected screen is updated. The boot screen is chosen at
+	 * compile time (WATCH_START_WITH_ANALOG_SCREEN); there is no
+	 * auto-switch. Touch MODE will switch at runtime later.
 	 * Sleep is shortened by drawing time for 1.00 s intervals.
 	 */
 	uint32_t hour = 10, minute = 10, second = 30;
 	uint32_t sw_hour = 0, sw_minute = 0, sw_second = 0;
-	enum screen_mode screen = SCREEN_ANALOG;
-	uint32_t ticks_on_screen = 0;
+	enum screen_mode screen = WATCH_START_WITH_ANALOG_SCREEN ?
+		SCREEN_ANALOG : SCREEN_STOPWATCH;
 
-	ret = enter_analog_screen(display_dev, hour, minute, second);
+	ret = (screen == SCREEN_ANALOG) ?
+		enter_analog_screen(display_dev, hour, minute, second) :
+		enter_stopwatch_screen(display_dev, sw_hour, sw_minute, sw_second);
 	if (ret != 0) {
-		printk("Analog screen enter failed: %d\n", ret);
+		printk("Initial screen enter failed: %d\n", ret);
 	}
 
-	printk("Analog %02u:%02u:%02u | Stopwatch %02u:%02u:%02u | Screen: Analog\n",
-	       hour, minute, second, sw_hour, sw_minute, sw_second);
+	printk("Analog %02u:%02u:%02u | Stopwatch %02u:%02u:%02u | Screen: %s\n",
+	       hour, minute, second, sw_hour, sw_minute, sw_second,
+	       (screen == SCREEN_ANALOG) ? "Analog" : "Stopwatch");
 
 	while (1) {
 		int64_t tick_start = k_uptime_get();
 		uint32_t old_hour = hour, old_minute = minute, old_second = second;
 		bool minute_changed = false;
-		bool screen_just_entered = false;
 
 		/* Advance the software clock by one second. */
 		if (++second >= 60) {
@@ -1133,30 +1136,7 @@ int main(void)
 			}
 		}
 
-		/* Temporary demo switching until touch MODE arrives:
-		 * toggle screens every SCREEN_SWITCH_SECONDS. On entry
-		 * the full screen is drawn, so no partial update below.
-		 */
-		if (++ticks_on_screen >= SCREEN_SWITCH_SECONDS) {
-			ticks_on_screen = 0;
-			screen_just_entered = true;
-			screen = (screen == SCREEN_ANALOG) ?
-				SCREEN_STOPWATCH : SCREEN_ANALOG;
-			if (screen == SCREEN_ANALOG) {
-				ret = enter_analog_screen(display_dev, hour,
-							  minute, second);
-			} else {
-				ret = enter_stopwatch_screen(display_dev, sw_hour,
-							     sw_minute, sw_second);
-			}
-			if (ret != 0) {
-				printk("Screen enter failed: %d\n", ret);
-			}
-		}
-
-		if (screen_just_entered) {
-			/* Full screen already drawn by enter_* above. */
-		} else if (screen == SCREEN_ANALOG && minute_changed) {
+		if (screen == SCREEN_ANALOG && minute_changed) {
 			/* Erase all old hands at their last drawn endpoints
 			 * (exact lines that were drawn), then draw new time.
 			 */
