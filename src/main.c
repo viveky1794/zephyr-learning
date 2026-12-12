@@ -47,7 +47,7 @@
 #include <zephyr/drivers/spi.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/display.h>
-#include "image_320x480_bgr888_from_landscape.h"
+#include "watch_face_320x480_bgr888.h"
 
 /* Backlight GPIO from zephyr,user */
 #define USER_NODE DT_PATH(zephyr_user)
@@ -268,9 +268,12 @@ int main(void)
 		printk("Display blanking off failed: %d\n", ret);
 	}
 
-	/* Image is in flash (.rodata); draw it on demand in one write. */
-	ret = draw_image_from_flash(display_dev, image_bgr888,
-				    IMAGE_WIDTH, IMAGE_HEIGHT, IMAGE_BPP);
+	/* Watch face is in flash (.rodata); draw it once in one write.
+	 * It stays in the panel's memory; hands will be drawn over it.
+	 */
+	ret = draw_image_from_flash(display_dev, watch_face_bgr888,
+				    WATCH_FACE_WIDTH, WATCH_FACE_HEIGHT,
+				    WATCH_FACE_BPP);
 	if (ret != 0) {
 		printk("Image write failed: %d\n", ret);
 	}
