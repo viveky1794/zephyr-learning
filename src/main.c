@@ -125,6 +125,58 @@ static int draw_image_from_flash(const struct device *display_dev,
 	return 0;
 }
 
+/*
+ * Draw a FLASH image on demand in strips/chunks (kept alongside the
+ * fastest single-write version above).
+ *
+ * Same zero-RAM-buffer method (pointer directly into flash, no copy),
+ * but the image is sent in chunks of `strip_height` rows:
+ * e.g. strip_height=20 -> 24 writes, 40 -> 12 writes.
+ * Slightly more overhead than the single-write version, but useful to
+ * watch the image appear strip by strip, isolate a failing strip,
+ * or compare speeds. Call whichever version is needed:
+ *   draw_image_from_flash(dev, img, w, h, bpp);          // fastest
+ *   draw_image_from_flash_strips(dev, img, w, h, bpp, 20); // chunked
+ * Non-static so it stays available to call from anywhere.
+ */
+int draw_image_from_flash_strips(const struct device *display_dev,
+				 const unsigned char *image,
+				 uint16_t width, uint16_t height,
+				 uint16_t bpp, uint16_t strip_height)
+{
+	if (strip_height == 0) {
+		printk("Image strip height must not be 0\n");
+		return -EINVAL;
+	}
+
+	size_t row_bytes = (size_t)width * bpp;
+
+	for (uint16_t y = 0; y < height; y += strip_height) {
+		uint16_t remaining = height - y;
+		uint16_t strip_h = (remaining < strip_height) ?
+			remaining : strip_height;
+
+		struct display_buffer_descriptor desc = {
+			.buf_size = row_bytes * strip_h,
+			.width = width,
+			.height = strip_h,
+			.pitch = width,
+		};
+
+		/* Pointer directly into flash: no RAM buffer, no copy. */
+		int ret = display_write(display_dev, 0, y, &desc,
+					image + (size_t)y * row_bytes);
+
+		if (ret != 0) {
+			printk("Image strip write failed at y=%u: %d\n", y, ret);
+			return ret;
+		}
+	}
+
+	printk("Image displayed\n");
+	return 0;
+}
+
 int show_color(const struct device *display_dev) {
 	/*
 	 * Create a solid red screen.
