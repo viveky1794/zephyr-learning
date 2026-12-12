@@ -40,6 +40,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
 #include <zephyr/devicetree_generated.h>
@@ -177,6 +178,250 @@ int draw_image_from_flash_strips(const struct device *display_dev,
 	return 0;
 }
 
+/*
+ * Stage 2: analog watch hands over the face.
+ *
+ * Hands are thick lines drawn with small square "stamps" (one tiny
+ * display_write per point along a Bresenham line). Stamp buffer is a
+ * reusable RAM workspace of at most 9x9 pixels - the face itself is
+ * never held in RAM. Colours are BGR888 byte order (B, G, R), same
+ * as the face image. Stage 2 redraws the whole face from flash every
+ * frame before drawing hands (simple, verifiable); stage 3 will
+ * erase only the old hands by repainting face pixels under them.
+ */
+#define WATCH_CENTER_X 160
+#define WATCH_CENTER_Y 240
+#define HAND_HOUR_LEN 75
+#define HAND_MINUTE_LEN 115
+#define HAND_SECOND_LEN 135
+#define HAND_MAX_STAMP 9
+
+/* Draw one filled square stamp of `stamp` x `stamp` pixels at (x, y). */
+static int draw_stamp(const struct device *display_dev, int16_t x, int16_t y,
+		      uint16_t stamp, const uint8_t *stampbuf)
+{
+	struct display_buffer_descriptor desc = {
+		.buf_size = (size_t)stamp * stamp * 3,
+		.width = stamp,
+		.height = stamp,
+		.pitch = stamp,
+	};
+
+	return display_write(display_dev, x, y, &desc, (void *)stampbuf);
+}
+
+/* Draw a thick line from (x0, y0) to (x1, y1) by stamping along it. */
+static int draw_thick_line(const struct device *display_dev,
+			   int16_t x0, int16_t y0, int16_t x1, int16_t y1,
+			   uint16_t stamp, uint8_t b, uint8_t g, uint8_t r)
+{
+	static uint8_t stampbuf[HAND_MAX_STAMP * HAND_MAX_STAMP * 3];
+
+	for (size_t i = 0; i < (size_t)stamp * stamp; i++) {
+		stampbuf[i * 3 + 0] = b;
+		stampbuf[i * 3 + 1] = g;
+		stampbuf[i * 3 + 2] = r;
+	}
+
+	int dx = (x1 > x0) ? (x1 - x0) : (x0 - x1);
+	int sx = (x0 < x1) ? 1 : -1;
+	int dy = (y1 > y0) ? (y0 - y1) : (y1 - y0); /* negative */
+	int sy = (y0 < y1) ? 1 : -1;
+	int err = dx + dy;
+	int x = x0;
+	int y = y0;
+
+	while (1) {
+		int ret = draw_stamp(display_dev, x - stamp / 2, y - stamp / 2,
+				     stamp, stampbuf);
+
+		if (ret != 0) {
+			return ret;
+		}
+		if (x == x1 && y == y1) {
+			break;
+		}
+		int e2 = 2 * err;
+
+		if (e2 >= dy) {
+			err += dy;
+			x += sx;
+		}
+		if (e2 <= dx) {
+			err += dx;
+			y += sy;
+		}
+	}
+	return 0;
+}
+
+/* Endpoint of a hand: angle is degrees clockwise from 12 o'clock. */
+static void hand_endpoint(uint16_t length, float angle_deg,
+			  int16_t *x, int16_t *y)
+{
+	const float pi = 3.14159265f;
+	float a = angle_deg * pi / 180.0f;
+
+	*x = (int16_t)(WATCH_CENTER_X + length * sinf(a) + 0.5f);
+	*y = (int16_t)(WATCH_CENTER_Y - length * cosf(a) + 0.5f);
+}
+
+/*
+ * Exact endpoints each hand was last drawn at. Erasing must replay
+ * the identical line (same endpoint, same stamps) that was drawn -
+ * recomputing the angle from the current time can differ by the
+ * seconds fraction (up to ~6 degrees for the minute hand) and
+ * leaves block traces of the old hand behind.
+ */
+static int16_t last_hour_end_x, last_hour_end_y;
+static int16_t last_minute_end_x, last_minute_end_y;
+static int16_t last_second_end_x, last_second_end_y;
+
+static int draw_hour_hand(const struct device *display_dev,
+			  uint32_t hour, uint32_t minute)
+{
+	int16_t x, y;
+
+	hand_endpoint(HAND_HOUR_LEN,
+		      ((hour % 12) + minute / 60.0f) * 30.0f, &x, &y);
+	last_hour_end_x = x;
+	last_hour_end_y = y;
+	return draw_thick_line(display_dev, WATCH_CENTER_X, WATCH_CENTER_Y,
+			       x, y, 9, 0x00, 0x00, 0x00);
+}
+
+static int draw_minute_hand(const struct device *display_dev,
+			    uint32_t minute, uint32_t second)
+{
+	int16_t x, y;
+
+	hand_endpoint(HAND_MINUTE_LEN,
+		      (minute + second / 60.0f) * 6.0f, &x, &y);
+	last_minute_end_x = x;
+	last_minute_end_y = y;
+	return draw_thick_line(display_dev, WATCH_CENTER_X, WATCH_CENTER_Y,
+			       x, y, 6, 0x00, 0x00, 0x00);
+}
+
+static int draw_second_hand(const struct device *display_dev, uint32_t second)
+{
+	int16_t x, y;
+
+	hand_endpoint(HAND_SECOND_LEN, second * 6.0f, &x, &y);
+	last_second_end_x = x;
+	last_second_end_y = y;
+	return draw_thick_line(display_dev, WATCH_CENTER_X, WATCH_CENTER_Y,
+			       x, y, 3, 0x00, 0x00, 0xFF);
+}
+
+static int draw_hub(const struct device *display_dev)
+{
+	static const uint8_t hubbuf[11 * 11 * 3] = {0};
+
+	return draw_stamp(display_dev, WATCH_CENTER_X - 5,
+			  WATCH_CENTER_Y - 5, 11, hubbuf);
+}
+
+/* Draw hour, minute, second hands and the center hub. */
+static int draw_hands(const struct device *display_dev,
+		      uint32_t hour, uint32_t minute, uint32_t second)
+{
+	int ret;
+
+	ret = draw_hour_hand(display_dev, hour, minute);
+	if (ret != 0) {
+		return ret;
+	}
+	ret = draw_minute_hand(display_dev, minute, second);
+	if (ret != 0) {
+		return ret;
+	}
+	ret = draw_second_hand(display_dev, second);
+	if (ret != 0) {
+		return ret;
+	}
+	return draw_hub(display_dev);
+}
+
+/*
+ * Erase a thick line by repainting the face pixels under it, stamp by
+ * stamp copied row-by-row from the flash face image into a small RAM
+ * stamp buffer. Used for the old second hand each tick (and for the
+ * old hour/minute hands when the minute rolls over), so the hour and
+ * minute hands do not need to be redrawn every second.
+ */
+static int erase_thick_line_from_face(const struct device *display_dev,
+				      int16_t x0, int16_t y0,
+				      int16_t x1, int16_t y1,
+				      uint16_t stamp)
+{
+	static uint8_t stampbuf[HAND_MAX_STAMP * HAND_MAX_STAMP * 3];
+	int dx = (x1 > x0) ? (x1 - x0) : (x0 - x1);
+	int sx = (x0 < x1) ? 1 : -1;
+	int dy = (y1 > y0) ? (y0 - y1) : (y1 - y0); /* negative */
+	int sy = (y0 < y1) ? 1 : -1;
+	int err = dx + dy;
+	int x = x0;
+	int y = y0;
+
+	while (1) {
+		int stamp_x = x - stamp / 2;
+		int stamp_y = y - stamp / 2;
+
+		for (uint16_t row = 0; row < stamp; row++) {
+			const uint8_t *src = &watch_face_bgr888[
+				((size_t)(stamp_y + row) * WATCH_FACE_WIDTH +
+				 stamp_x) * WATCH_FACE_BPP];
+			memcpy(&stampbuf[(size_t)row * stamp * WATCH_FACE_BPP],
+			       src, (size_t)stamp * WATCH_FACE_BPP);
+		}
+
+		struct display_buffer_descriptor desc = {
+			.buf_size = (size_t)stamp * stamp * WATCH_FACE_BPP,
+			.width = stamp,
+			.height = stamp,
+			.pitch = stamp,
+		};
+		int ret = display_write(display_dev, stamp_x, stamp_y,
+					&desc, stampbuf);
+
+		if (ret != 0) {
+			return ret;
+		}
+		if (x == x1 && y == y1) {
+			break;
+		}
+		int e2 = 2 * err;
+
+		if (e2 >= dy) {
+			err += dy;
+			x += sx;
+		}
+		if (e2 <= dx) {
+			err += dx;
+			y += sy;
+		}
+	}
+	return 0;
+}
+
+/* True if two hand angles (degrees clockwise from 12) are within tol. */
+static bool angles_close(float a, float b, float tol_deg)
+{
+	float diff = a - b;
+
+	if (diff < 0) {
+		diff = -diff;
+	}
+	while (diff >= 360.0f) {
+		diff -= 360.0f;
+	}
+	if (diff > 180.0f) {
+		diff = 360.0f - diff;
+	}
+	return diff < tol_deg;
+}
+
 int show_color(const struct device *display_dev) {
 	/*
 	 * Create a solid red screen.
@@ -268,9 +513,19 @@ int main(void)
 		printk("Display blanking off failed: %d\n", ret);
 	}
 
-	/* Watch face is in flash (.rodata); draw it once in one write.
-	 * It stays in the panel's memory; hands will be drawn over it.
+	/*
+	 * Stage 2 watch loop: software clock starting at 10:10:30,
+	 * ticking once per second. The face and the hour/minute hands
+	 * are drawn only once - they barely move each second. Every
+	 * tick only the old second hand is erased (face pixels stamped
+	 * back over it from flash) and the new second hand drawn.
+	 * Hour/minute are redrawn only when the minute changes, or
+	 * if the old second hand overlapped them and erasing it
+	 * stamped over parts of them. The sleep is shortened by the
+	 * drawing time so ticks stay at 1.00 s intervals.
 	 */
+	uint32_t hour = 10, minute = 10, second = 30;
+
 	ret = draw_image_from_flash(display_dev, watch_face_bgr888,
 				    WATCH_FACE_WIDTH, WATCH_FACE_HEIGHT,
 				    WATCH_FACE_BPP);
@@ -278,8 +533,105 @@ int main(void)
 		printk("Image write failed: %d\n", ret);
 	}
 
+	ret = draw_hands(display_dev, hour, minute, second);
+	if (ret != 0) {
+		printk("Hands write failed: %d\n", ret);
+	}
+
+	printk("%02u:%02u:%02u\n", hour, minute, second);
+
 	while (1) {
-		k_sleep(K_SECONDS(1));
+		int64_t tick_start = k_uptime_get();
+		uint32_t old_hour = hour, old_minute = minute, old_second = second;
+		bool minute_changed = false;
+
+		/* Advance the software clock by one second. */
+		if (++second >= 60) {
+			second = 0;
+			minute_changed = true;
+			if (++minute >= 60) {
+				minute = 0;
+				if (++hour >= 24) {
+					hour = 0;
+				}
+			}
+		}
+
+		if (minute_changed) {
+			/* Erase all old hands at their last drawn endpoints
+			 * (exact lines that were drawn), then draw new time.
+			 */
+			ret = erase_thick_line_from_face(display_dev,
+							 WATCH_CENTER_X, WATCH_CENTER_Y,
+							 last_hour_end_x, last_hour_end_y, 9);
+			if (ret == 0) {
+				ret = erase_thick_line_from_face(display_dev,
+								 WATCH_CENTER_X, WATCH_CENTER_Y,
+								 last_minute_end_x,
+								 last_minute_end_y, 6);
+			}
+			if (ret == 0) {
+				ret = erase_thick_line_from_face(display_dev,
+								 WATCH_CENTER_X, WATCH_CENTER_Y,
+								 last_second_end_x,
+								 last_second_end_y, 3);
+			}
+			if (ret == 0) {
+				ret = draw_hands(display_dev, hour, minute, second);
+			}
+		} else {
+			/* Erase only the old second hand, draw the new one. */
+			ret = erase_thick_line_from_face(display_dev,
+							 WATCH_CENTER_X, WATCH_CENTER_Y,
+							 last_second_end_x,
+							 last_second_end_y, 3);
+			if (ret == 0) {
+				float old_sec_angle = old_second * 6.0f;
+				float hour_angle =
+					((old_hour % 12) + old_minute / 60.0f) * 30.0f;
+				float min_angle =
+					(old_minute + old_second / 60.0f) * 6.0f;
+
+				/* Repair hour/minute if the erased second
+				 * hand was lying on top of them. Redraw to
+				 * their stored endpoints (the exact lines
+				 * originally drawn), not recomputed angles.
+				 */
+				if (angles_close(old_sec_angle, hour_angle, 3.0f)) {
+					ret = draw_thick_line(display_dev,
+							      WATCH_CENTER_X, WATCH_CENTER_Y,
+							      last_hour_end_x,
+							      last_hour_end_y,
+							      9, 0x00, 0x00, 0x00);
+				}
+				if (ret == 0 &&
+				    angles_close(old_sec_angle, min_angle, 3.0f)) {
+					ret = draw_thick_line(display_dev,
+							      WATCH_CENTER_X, WATCH_CENTER_Y,
+							      last_minute_end_x,
+							      last_minute_end_y,
+							      6, 0x00, 0x00, 0x00);
+				}
+			}
+			if (ret == 0) {
+				ret = draw_second_hand(display_dev, second);
+			}
+			if (ret == 0) {
+				ret = draw_hub(display_dev);
+			}
+		}
+
+		if (ret != 0) {
+			printk("Hands update failed: %d\n", ret);
+		}
+
+		printk("%02u:%02u:%02u\n", hour, minute, second);
+
+		int64_t elapsed = k_uptime_get() - tick_start;
+
+		if (elapsed < 1000) {
+			k_msleep(1000 - elapsed);
+		}
 	}
 
 	return 0;
