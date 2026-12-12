@@ -88,45 +88,37 @@ static void backlight_on(void)
 }
 
 /*
- * Draw an image that lives in FLASH on demand, with ZERO buffer in RAM.
+ * Draw an image that lives in FLASH on demand, fastest way:
+ * ONE single display_write of the whole image.
  *
  * The image array is `static const`, so the linker places it in
  * .rodata in flash (verified in zephyr.map: 0x3f40xxxx, 460800 bytes),
- * never in RAM. No strip buffer and no memcpy: each strip is sent by
- * passing a pointer directly into the flash array (image + offset),
- * and the SPI driver reads the bytes straight from that flash address.
+ * never in RAM. Zero buffer in RAM and no memcpy: the flash pointer
+ * is passed directly to display_write() and the SPI driver reads the
+ * bytes straight from that flash address. One write means one window
+ * setup (CASET/RASET/RAMWR) instead of one per strip, so overhead is
+ * minimum. (Total SPI wire time is the same 460800 bytes either way.)
  * Once drawn, nothing image-related exists in RAM.
  * Call this whenever the image is needed, from anywhere.
  */
-#define IMAGE_STRIP_HEIGHT 40
-
 static int draw_image_from_flash(const struct device *display_dev,
 				 const unsigned char *image,
 				 uint16_t width, uint16_t height,
 				 uint16_t bpp)
 {
-	size_t row_bytes = (size_t)width * bpp;
+	struct display_buffer_descriptor desc = {
+		.buf_size = (size_t)width * height * bpp,
+		.width = width,
+		.height = height,
+		.pitch = width,
+	};
 
-	for (uint16_t y = 0; y < height; y += IMAGE_STRIP_HEIGHT) {
-		uint16_t remaining = height - y;
-		uint16_t strip_h = (remaining < IMAGE_STRIP_HEIGHT) ?
-			remaining : IMAGE_STRIP_HEIGHT;
+	/* Pointer directly into flash: no RAM buffer, no copy, one write. */
+	int ret = display_write(display_dev, 0, 0, &desc, image);
 
-		struct display_buffer_descriptor desc = {
-			.buf_size = row_bytes * strip_h,
-			.width = width,
-			.height = strip_h,
-			.pitch = width,
-		};
-
-		/* Pointer directly into flash: no RAM buffer, no copy. */
-		int ret = display_write(display_dev, 0, y, &desc,
-					image + (size_t)y * row_bytes);
-
-		if (ret != 0) {
-			printk("Image strip write failed at y=%u: %d\n", y, ret);
-			return ret;
-		}
+	if (ret != 0) {
+		printk("Image write failed: %d\n", ret);
+		return ret;
 	}
 
 	printk("Image displayed\n");
@@ -224,7 +216,7 @@ int main(void)
 		printk("Display blanking off failed: %d\n", ret);
 	}
 
-	/* Image is in flash (.rodata); draw it on demand, strip by strip. */
+	/* Image is in flash (.rodata); draw it on demand in one write. */
 	ret = draw_image_from_flash(display_dev, image_bgr888,
 				    IMAGE_WIDTH, IMAGE_HEIGHT, IMAGE_BPP);
 	if (ret != 0) {
