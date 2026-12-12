@@ -23,17 +23,17 @@
 |---------------|-----------------|
 | LED           | D32             |
 |---------------|-----------------|
-| MISO          |                 |
+| MISO          | D19             |
 |---------------|-----------------|
-| T_CLK         |                 |
+| T_CLK         | D18             |
 |---------------|-----------------|
-| T_CS          |                 |
+| T_CS          | D5              |
 |---------------|-----------------|
-| T_DIN         |                 |
+| T_DIN         | D23             |
 |---------------|-----------------|
-| T_DO          |                 |
+| T_DO          | D19             |
 |---------------|-----------------|
-| T_IRQ         |                 |
+| T_IRQ         | D27             |
 |---------------|-----------------|
 |               |                 |
 ***********************************/
@@ -48,6 +48,7 @@
 #include <zephyr/drivers/spi.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/display.h>
+#include <zephyr/input/input.h>
 #include "watch_face_320x480_bgr888.h"
 #include "digital_font_bgr888.h"
 #include "text_font_bgr888.h"
@@ -663,9 +664,367 @@ red_done:
 	return ret;
 }
 
+/*
+ * Touch input (XPT2046 on SPI3, CS=D5, IRQ=D27 - see app.overlay
+ * and the wiring table at the top of this file).
+ *
+ * Phase 1 (diagnostic): the callback only stores the latest
+ * reported position/pressed state; the main loop draws a red
+ * marker at the reported coordinates and prints them. Tap the
+ * four corners to calibrate axis inversion/swap before buttons
+ * are trusted. Drawing is kept in the main loop so display
+ * writes never race between threads.
+ */
+static volatile int16_t touch_x, touch_y;
+static volatile bool touch_pressed;
+/* Latched on press/release so even a quick tap shorter than one
+ * main-loop tick is not missed by the polling consumption below.
+ */
+static volatile int16_t touch_press_x, touch_press_y;
+static volatile int16_t touch_release_x, touch_release_y;
+static volatile bool touch_press_pending, touch_release_pending;
+
+static void touch_callback(struct input_event *evt, void *user_data)
+{
+	ARG_UNUSED(user_data);
+
+	if (evt->type == INPUT_EV_ABS && evt->code == INPUT_ABS_X) {
+		touch_x = (int16_t)evt->value;
+	} else if (evt->type == INPUT_EV_ABS && evt->code == INPUT_ABS_Y) {
+		touch_y = (int16_t)evt->value;
+	} else if (evt->type == INPUT_EV_KEY && evt->code == INPUT_BTN_TOUCH) {
+		touch_pressed = evt->value != 0;
+		if (touch_pressed) {
+			touch_press_x = touch_x;
+			touch_press_y = touch_y;
+			touch_press_pending = true;
+		} else {
+			touch_release_x = touch_x;
+			touch_release_y = touch_y;
+			touch_release_pending = true;
+		}
+	}
+}
+
+INPUT_CALLBACK_DEFINE(NULL, touch_callback, NULL);
+
+/* Draw a red 11x11 marker at reported touch coordinates (clamped). */
+static int draw_touch_marker(const struct device *display_dev,
+			     int16_t x, int16_t y)
+{
+	static uint8_t markerbuf[11 * 11 * 3];
+	int16_t mx = x - 5;
+	int16_t my = y - 5;
+
+	if (mx < 0) {
+		mx = 0;
+	}
+	if (my < 0) {
+		my = 0;
+	}
+	if (mx > WATCH_FACE_WIDTH - 11) {
+		mx = WATCH_FACE_WIDTH - 11;
+	}
+	if (my > WATCH_FACE_HEIGHT - 11) {
+		my = WATCH_FACE_HEIGHT - 11;
+	}
+
+	for (size_t i = 0; i < 11 * 11; i++) {
+		markerbuf[i * 3 + 0] = 0x00; /* B */
+		markerbuf[i * 3 + 1] = 0x00; /* G */
+		markerbuf[i * 3 + 2] = 0xFF; /* R */
+	}
+	return draw_stamp(display_dev, mx, my, 11, markerbuf);
+}
+
+/*
+ * Touch calibration (on-screen wizard, run at boot).
+ *
+ * Shows a crosshair at 5 known targets (4 corners + centre), one
+ * at a time. Each tap's reported coordinates are recorded, then
+ * the axis mapping is derived: swapped axes (reported x follows
+ * target y or vice versa), per-axis scale/offset (negative scale
+ * = inverted axis, absorbed into the affine). The mapping is
+ * applied to every later touch report in touch_apply_calibration().
+ * Values are RAM-only for now; once known they can be baked into
+ * the DT (inverted-x/y, swapped-x-y, min/max) and this wizard
+ * skipped. A 30 s timeout per point aborts to identity mapping
+ * so the watch still boots without touch.
+ */
+static bool touch_swapped;
+static float touch_x_scale = 1.0f, touch_x_offset = 0.0f;
+static float touch_y_scale = 1.0f, touch_y_offset = 0.0f;
+
+static void touch_apply_calibration(int16_t rx, int16_t ry,
+				    int16_t *cx, int16_t *cy)
+{
+	float ux = touch_swapped ? (float)ry : (float)rx;
+	float uy = touch_swapped ? (float)rx : (float)ry;
+	float fx = ux * touch_x_scale + touch_x_offset;
+	float fy = uy * touch_y_scale + touch_y_offset;
+
+	if (fx < 0.0f) {
+		fx = 0.0f;
+	} else if (fx > WATCH_FACE_WIDTH - 1) {
+		fx = WATCH_FACE_WIDTH - 1;
+	}
+	if (fy < 0.0f) {
+		fy = 0.0f;
+	} else if (fy > WATCH_FACE_HEIGHT - 1) {
+		fy = WATCH_FACE_HEIGHT - 1;
+	}
+	*cx = (int16_t)(fx + 0.5f);
+	*cy = (int16_t)(fy + 0.5f);
+}
+
+static int touch_abs_int(int v)
+{
+	return (v < 0) ? -v : v;
+}
+
+static int run_touch_calibration(const struct device *display_dev,
+				 const struct device *touch_dev)
+{
+	static const int16_t targets[5][2] = {
+		{40, 40}, {280, 40}, {40, 440}, {280, 440}, {160, 240},
+	};
+	int16_t reported[5][2];
+	int ret;
+
+	if (!device_is_ready(touch_dev)) {
+		printk("Calibration skipped: touch not ready\n");
+		return -ENODEV;
+	}
+
+	/* Background RGB (24,24,28) = BGR (28,24,24), like stopwatch screen. */
+	ret = fill_rect(display_dev, 0, 0, WATCH_FACE_WIDTH, WATCH_FACE_HEIGHT,
+			28, 24, 24);
+	if (ret != 0) {
+		return ret;
+	}
+	ret = draw_text(display_dev, 7, 24, "TOUCH CALIBRATION");
+	if (ret != 0) {
+		return ret;
+	}
+	ret = draw_text(display_dev, 25, 52, "TAP THE MARKER");
+	if (ret != 0) {
+		return ret;
+	}
+
+	for (int step = 0; step < 5; step++) {
+		int16_t tx = targets[step][0];
+		int16_t ty = targets[step][1];
+
+		if (step > 0) {
+			ret = fill_rect(display_dev,
+					targets[step - 1][0] - 28,
+					targets[step - 1][1] - 28, 56, 56,
+					28, 24, 24);
+			if (ret != 0) {
+				return ret;
+			}
+		}
+
+		/* Red crosshair (BGR red = 0,0,255) and step digit. */
+		ret = fill_rect(display_dev, tx - 24, ty - 3, 48, 6, 0, 0, 0xFF);
+		if (ret != 0) {
+			return ret;
+		}
+		ret = fill_rect(display_dev, tx - 3, ty - 24, 6, 48, 0, 0, 0xFF);
+		if (ret != 0) {
+			return ret;
+		}
+		{
+			struct display_buffer_descriptor desc = {
+				.buf_size = (size_t)DIGITAL_GLYPH_WIDTH *
+					DIGITAL_GLYPH_HEIGHT * 3,
+				.width = DIGITAL_GLYPH_WIDTH,
+				.height = DIGITAL_GLYPH_HEIGHT,
+				.pitch = DIGITAL_GLYPH_WIDTH,
+			};
+			const uint8_t *glyph = &digital_glyphs_bgr888[
+				(size_t)(step + 1) * DIGITAL_GLYPH_WIDTH *
+				DIGITAL_GLYPH_HEIGHT * 3];
+
+			ret = display_write(display_dev, 16, 16, &desc, glyph);
+			if (ret != 0) {
+				return ret;
+			}
+		}
+
+		printk("Calibration point %d: tap target (%d,%d)\n",
+		       step + 1, tx, ty);
+
+		/* Wait for a latched press (30 s timeout per point). */
+		int64_t start = k_uptime_get();
+		bool got = false;
+		int16_t rx = 0, ry = 0;
+
+		while ((k_uptime_get() - start) < 30000) {
+			unsigned int key = irq_lock();
+
+			if (touch_press_pending) {
+				touch_press_pending = false;
+				rx = touch_press_x;
+				ry = touch_press_y;
+				got = true;
+			}
+			irq_unlock(key);
+			if (got) {
+				break;
+			}
+			k_msleep(50);
+		}
+		if (!got) {
+			printk("Calibration timeout at point %d\n", step + 1);
+			return -ETIMEDOUT;
+		}
+		reported[step][0] = rx;
+		reported[step][1] = ry;
+		printk("Calibration point %d: reported x=%d y=%d\n",
+		       step + 1, rx, ry);
+	}
+
+	/* Derive swapped axes from TL->TR and TL->BL reported deltas. */
+	int dx1 = reported[1][0] - reported[0][0];
+	int dy1 = reported[1][1] - reported[0][1];
+	int dx2 = reported[2][0] - reported[0][0];
+	int dy2 = reported[2][1] - reported[0][1];
+
+	bool swapped = (touch_abs_int(dx1) < touch_abs_int(dy1)) ||
+		       (touch_abs_int(dy2) < touch_abs_int(dx2));
+
+	float ux[5], uy[5];
+
+	for (int i = 0; i < 5; i++) {
+		ux[i] = swapped ? (float)reported[i][1] : (float)reported[i][0];
+		uy[i] = swapped ? (float)reported[i][0] : (float)reported[i][1];
+	}
+
+	float denom_x = ux[1] - ux[0];
+	float denom_y = uy[2] - uy[0];
+
+	/* Reject invalid data (e.g. all-zero SPI reads when the touch
+	 * controller does not respond): keep the identity mapping
+	 * instead of applying a bogus calibration.
+	 */
+	if (denom_x == 0.0f || denom_y == 0.0f) {
+		printk("Calibration invalid: no axis movement in reported "
+		       "data (check T_CS/T_DO wiring)\n");
+		return -EINVAL;
+	}
+
+	touch_swapped = swapped;
+	touch_x_scale = 240.0f / denom_x;
+	touch_x_offset = 40.0f - ux[0] * touch_x_scale;
+	touch_y_scale = 400.0f / denom_y;
+	touch_y_offset = 40.0f - uy[0] * touch_y_scale;
+
+	printk("Calibration done: swapped=%d x_scale=%d.%03d x_off=%d.%03d "
+	       "y_scale=%d.%03d y_off=%d.%03d\n",
+	       touch_swapped,
+	       (int)touch_x_scale, (int)(touch_x_scale * 1000) % 1000,
+	       (int)touch_x_offset, (int)(touch_x_offset * 1000) % 1000,
+	       (int)touch_y_scale, (int)(touch_y_scale * 1000) % 1000,
+	       (int)touch_y_offset, (int)(touch_y_offset * 1000) % 1000);
+
+	ret = fill_rect(display_dev, 0, 0, WATCH_FACE_WIDTH, WATCH_FACE_HEIGHT,
+			28, 24, 24);
+	if (ret != 0) {
+		return ret;
+	}
+	ret = draw_text(display_dev, 16, 228, "CALIBRATION DONE");
+	if (ret != 0) {
+		return ret;
+	}
+	k_sleep(K_SECONDS(2));
+	return 0;
+}
+
+/*
+ * TEMPORARY bit-bang diagnostic (set to 0 to disable when done).
+ * Bypasses the SPI peripheral entirely: drives CS/SCK/MOSI as plain
+ * GPIOs and reads MISO directly, printing raw XPT2046 response bytes.
+ * This isolates wiring/power from Zephyr SPI/CS/pinctrl configuration.
+ * NOTE: while enabled it steals the SPI pins, so the TFT will not
+ * work in this build - that is expected for the diagnostic run.
+ */
+#define TOUCH_BITBANG_DIAGNOSTIC 0
+
+#if TOUCH_BITBANG_DIAGNOSTIC
+#define BB_SCK 18
+#define BB_MOSI 23
+#define BB_MISO 19
+#define BB_CS 5
+#define BB_IRQ 27
+
+static const struct device *bb_gpio0;
+
+static uint8_t bb_transfer_byte(uint8_t out)
+{
+	uint8_t in = 0;
+
+	for (int i = 7; i >= 0; i--) {
+		gpio_pin_set_raw(bb_gpio0, BB_MOSI, (out >> i) & 1);
+		k_busy_wait(2);
+		gpio_pin_set_raw(bb_gpio0, BB_SCK, 1); /* slave changes DOUT */
+		k_busy_wait(2);
+		in = (in << 1) | (uint8_t)gpio_pin_get_raw(bb_gpio0, BB_MISO);
+		gpio_pin_set_raw(bb_gpio0, BB_SCK, 0); /* slave samples DIN */
+		k_busy_wait(2);
+	}
+	return in;
+}
+
+static void bb_read_channel(uint8_t cmd, uint8_t raw[3])
+{
+	gpio_pin_set_raw(bb_gpio0, BB_CS, 0);
+	k_busy_wait(2);
+	(void)bb_transfer_byte(cmd);
+	k_busy_wait(30); /* conversion time, clock idle low */
+	for (int j = 0; j < 3; j++) {
+		raw[j] = bb_transfer_byte(0x00);
+	}
+	gpio_pin_set_raw(bb_gpio0, BB_CS, 1);
+	k_busy_wait(2);
+}
+
+static int touch_bitbang_diagnostic_loop(void)
+{
+	bb_gpio0 = DEVICE_DT_GET(DT_NODELABEL(gpio0));
+
+	gpio_pin_configure(bb_gpio0, BB_SCK, GPIO_OUTPUT_LOW);
+	gpio_pin_configure(bb_gpio0, BB_MOSI, GPIO_OUTPUT_LOW);
+	gpio_pin_configure(bb_gpio0, BB_CS, GPIO_OUTPUT_HIGH);
+	gpio_pin_configure(bb_gpio0, BB_MISO, GPIO_INPUT);
+	gpio_pin_configure(bb_gpio0, BB_IRQ, GPIO_INPUT);
+
+	printk("BITBANG DIAGNOSTIC: raw XPT2046 reads every 250 ms.\n");
+	printk("Tap corners/centre slowly - values should change with position.\n");
+	printk("Cmd X=0xD7 Y=0x97 Z1=0xB7, irq=1 means T_IRQ high (no touch).\n");
+
+	while (1) {
+		uint8_t rawx[3], rawy[3], rawz[3];
+
+		bb_read_channel(0xD7, rawx); /* X channel */
+		bb_read_channel(0x97, rawy); /* Y channel */
+		bb_read_channel(0xB7, rawz); /* Z1 (pressure) channel */
+		printk("BB irq=%d X=%02x%02x%02x Y=%02x%02x%02x Z1=%02x%02x%02x\n",
+		       gpio_pin_get_raw(bb_gpio0, BB_IRQ),
+		       rawx[0], rawx[1], rawx[2],
+		       rawy[0], rawy[1], rawy[2],
+		       rawz[0], rawz[1], rawz[2]);
+		k_msleep(250);
+	}
+	return 0;
+}
+#endif /* TOUCH_BITBANG_DIAGNOSTIC */
+
+
 int main(void)
 {
 	const struct device *display_dev;
+	const struct device *touch_dev;
 	struct display_capabilities caps;
 	int ret;
 
@@ -683,6 +1042,19 @@ int main(void)
 		return -ENODEV;
 	}
 
+	touch_dev = DEVICE_DT_GET(DT_NODELABEL(xpt2046));
+
+	if (!device_is_ready(touch_dev)) {
+		printk("Touch device not ready (watch continues without touch)\n");
+	} else {
+		printk("Touch device ready\n");
+	}
+
+#if TOUCH_BITBANG_DIAGNOSTIC
+	printk("*** BITBANG DIAGNOSTIC BUILD: TFT disabled, raw touch reads only ***\n");
+	(void)touch_bitbang_diagnostic_loop(); /* never returns */
+#endif
+
 	display_get_capabilities(display_dev, &caps);
 
 	printk("Resolution: %ux%u\n",
@@ -693,6 +1065,16 @@ int main(void)
 	ret = display_blanking_off(display_dev);
 	if (ret != 0) {
 		printk("Display blanking off failed: %d\n", ret);
+	}
+
+	/* On-screen touch calibration wizard (5 tapped crosshairs).
+	 * On timeout/failure the identity mapping is kept and the
+	 * watch still boots. Results are printed for later baking
+	 * into DT properties.
+	 */
+	ret = run_touch_calibration(display_dev, touch_dev);
+	if (ret != 0) {
+		printk("Touch calibration not completed: %d (continuing)\n", ret);
 	}
 
 	/*
@@ -844,6 +1226,41 @@ int main(void)
 
 		if (ret != 0) {
 			printk("Display update failed: %d\n", ret);
+		}
+
+		/* Touch diagnostic (phase 1): draw marker at the reported
+		 * position and print latched press/release events. Tap
+		 * corners to calibrate axes. Latch copy/clear is atomic
+		 * w.r.t. the input-thread callback.
+		 */
+		{
+			unsigned int key = irq_lock();
+			bool has_press = touch_press_pending;
+			bool has_release = touch_release_pending;
+			int16_t px = touch_press_x, py = touch_press_y;
+			int16_t rx = touch_release_x, ry = touch_release_y;
+
+			touch_press_pending = false;
+			touch_release_pending = false;
+			irq_unlock(key);
+
+			if (has_press) {
+				int16_t cx, cy;
+				int mret;
+
+				touch_apply_calibration(px, py, &cx, &cy);
+				mret = draw_touch_marker(display_dev, cx, cy);
+				printk("Touch pressed: reported x=%d y=%d "
+				       "calibrated x=%d y=%d (marker ret %d)\n",
+				       px, py, cx, cy, mret);
+			}
+			if (has_release) {
+				int16_t cx, cy;
+
+				touch_apply_calibration(rx, ry, &cx, &cy);
+				printk("Touch released: reported x=%d y=%d "
+				       "calibrated x=%d y=%d\n", rx, ry, cx, cy);
+			}
 		}
 
 		printk("Analog %02u:%02u:%02u | Stopwatch %02u:%02u:%02u | Screen: %s\n",

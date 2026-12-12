@@ -6,16 +6,54 @@
 
 
 #include <zephyr/dt-bindings/display/panel.h>
+#include <zephyr/dt-bindings/pinctrl/esp32-pinctrl.h>
 
 &spi2 {
     status = "disabled";
 };
 
+/* SPI3 pinctrl without the hardware CS0 pin (GPIO5): both display
+ * (CS=D15) and touch (CS=D5) use software GPIO chip-selects, and
+ * muxing D5 to the SPI peripheral CS function prevents the GPIO
+ * driver from owning the touch CS line (touch reads returned 0). */
+&pinctrl {
+    spim3_no_cs_default: spim3_no_cs_default {
+        group1 {
+            pinmux = <SPIM3_MISO_GPIO19>,
+                     <SPIM3_SCLK_GPIO18>;
+        };
+
+        group2 {
+            pinmux = <SPIM3_MOSI_GPIO23>;
+            output-low;
+        };
+    };
+};
+
 &spi3 {
-    pinctrl-0 = <&spim3_default>;
+    pinctrl-0 = <&spim3_no_cs_default>;
     pinctrl-names = "default";
-    cs-gpios = <&gpio0 15 GPIO_ACTIVE_LOW>;
+    cs-gpios = <&gpio0 15 GPIO_ACTIVE_LOW>, <&gpio0 5 GPIO_ACTIVE_LOW>;
     status = "okay";
+
+    /* XPT2046 resistive touch controller (shares SPI3 with display).
+     * reg=<1> selects the second CS entry above (D5); display is
+     * index 0 (D15). Initial calibration: full raw range, no axis
+     * inversion/swap yet - diagnostic first, then calibrate. */
+    xpt2046: xpt2046@1 {
+        compatible = "xptek,xpt2046";
+        reg = <1>;
+        spi-max-frequency = <1000000>;
+        spi-cpha;
+        int-gpios = <&gpio0 27 GPIO_ACTIVE_LOW>;
+        touchscreen-size-x = <320>;
+        touchscreen-size-y = <480>;
+        min-x = <0>;
+        min-y = <0>;
+        max-x = <4095>;
+        max-y = <4095>;
+        reads = <4>;
+    };
 };
 
 
