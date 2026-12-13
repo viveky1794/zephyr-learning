@@ -48,7 +48,20 @@
 #include <zephyr/drivers/spi.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/display.h>
+
+/*
+ * Touch controller (XPT2046) compile-time switch.
+ * 0 = touch code compiled out (normal watch build).
+ * 1 = touch enabled (also requires CONFIG_INPUT_XPT2046=y in
+ *     prj.conf; DT node is present in app.overlay).
+ * Touch position data path has a hardware wiring issue (all-zero
+ * reads), so this stays 0 until the wiring is fixed.
+ */
+#define WATCH_ENABLE_TOUCH 0
+
+#if WATCH_ENABLE_TOUCH
 #include <zephyr/input/input.h>
+#endif
 #include "watch_face_320x480_bgr888.h"
 #include "digital_font_bgr888.h"
 #include "text_font_bgr888.h"
@@ -665,6 +678,7 @@ red_done:
 	return ret;
 }
 
+#if WATCH_ENABLE_TOUCH
 /*
  * Touch input (XPT2046 on SPI3, CS=D5, IRQ=D27 - see app.overlay
  * and the wiring table at the top of this file).
@@ -950,7 +964,7 @@ static int run_touch_calibration(const struct device *display_dev,
  * NOTE: while enabled it steals the SPI pins, so the TFT will not
  * work in this build - that is expected for the diagnostic run.
  */
-#define TOUCH_BITBANG_DIAGNOSTIC 1
+#define TOUCH_BITBANG_DIAGNOSTIC 0
 
 #if TOUCH_BITBANG_DIAGNOSTIC
 #define BB_SCK 18
@@ -1077,11 +1091,14 @@ static int touch_bitbang_diagnostic_loop(void)
 	return 0;
 }
 #endif /* TOUCH_BITBANG_DIAGNOSTIC */
+#endif /* WATCH_ENABLE_TOUCH */
 
 int main(void)
 {
 	const struct device *display_dev;
+#if WATCH_ENABLE_TOUCH
 	const struct device *touch_dev;
+#endif
 	struct display_capabilities caps;
 	int ret;
 
@@ -1099,6 +1116,7 @@ int main(void)
 		return -ENODEV;
 	}
 
+#if WATCH_ENABLE_TOUCH
 	touch_dev = DEVICE_DT_GET(DT_NODELABEL(xpt2046));
 
 	if (!device_is_ready(touch_dev)) {
@@ -1111,6 +1129,7 @@ int main(void)
 	printk("*** BITBANG DIAGNOSTIC BUILD: TFT disabled, raw touch reads only ***\n");
 	(void)touch_bitbang_diagnostic_loop(); /* never returns */
 #endif
+#endif /* WATCH_ENABLE_TOUCH */
 
 	display_get_capabilities(display_dev, &caps);
 
@@ -1124,6 +1143,7 @@ int main(void)
 		printk("Display blanking off failed: %d\n", ret);
 	}
 
+#if WATCH_ENABLE_TOUCH
 	/* On-screen touch calibration wizard (5 tapped crosshairs).
 	 * On timeout/failure the identity mapping is kept and the
 	 * watch still boots. Results are printed for later baking
@@ -1133,6 +1153,7 @@ int main(void)
 	if (ret != 0) {
 		printk("Touch calibration not completed: %d (continuing)\n", ret);
 	}
+#endif /* WATCH_ENABLE_TOUCH */
 
 	/*
 	 * Two-screen watch loop, ticking once per second:
@@ -1265,6 +1286,7 @@ int main(void)
 			printk("Display update failed: %d\n", ret);
 		}
 
+#if WATCH_ENABLE_TOUCH
 		/* Touch diagnostic (phase 1): draw marker at the reported
 		 * position and print latched press/release events. Tap
 		 * corners to calibrate axes. Latch copy/clear is atomic
@@ -1299,6 +1321,7 @@ int main(void)
 				       "calibrated x=%d y=%d\n", rx, ry, cx, cy);
 			}
 		}
+#endif /* WATCH_ENABLE_TOUCH */
 
 		printk("Analog %02u:%02u:%02u | Stopwatch %02u:%02u:%02u | Screen: %s\n",
 		       hour, minute, second, sw_hour, sw_minute, sw_second,
