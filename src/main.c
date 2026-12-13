@@ -950,7 +950,7 @@ static int run_touch_calibration(const struct device *display_dev,
  * NOTE: while enabled it steals the SPI pins, so the TFT will not
  * work in this build - that is expected for the diagnostic run.
  */
-#define TOUCH_BITBANG_DIAGNOSTIC 0
+#define TOUCH_BITBANG_DIAGNOSTIC 1
 
 #if TOUCH_BITBANG_DIAGNOSTIC
 #define BB_SCK 18
@@ -961,33 +961,52 @@ static int run_touch_calibration(const struct device *display_dev,
 
 static const struct device *bb_gpio0;
 
-static uint8_t bb_transfer_byte(uint8_t out)
+static uint8_t bb_transfer_byte_phase(uint8_t out, bool sample_after_rise)
 {
 	uint8_t in = 0;
 
 	for (int i = 7; i >= 0; i--) {
 		gpio_pin_set_raw(bb_gpio0, BB_MOSI, (out >> i) & 1);
 		k_busy_wait(2);
-		gpio_pin_set_raw(bb_gpio0, BB_SCK, 1); /* slave changes DOUT */
+		if (!sample_after_rise) {
+			in = (in << 1) |
+				(uint8_t)gpio_pin_get_raw(bb_gpio0, BB_MISO);
+		}
+		gpio_pin_set_raw(bb_gpio0, BB_SCK, 1);
 		k_busy_wait(2);
-		in = (in << 1) | (uint8_t)gpio_pin_get_raw(bb_gpio0, BB_MISO);
-		gpio_pin_set_raw(bb_gpio0, BB_SCK, 0); /* slave samples DIN */
+		if (sample_after_rise) {
+			in = (in << 1) |
+				(uint8_t)gpio_pin_get_raw(bb_gpio0, BB_MISO);
+		}
+		gpio_pin_set_raw(bb_gpio0, BB_SCK, 0);
 		k_busy_wait(2);
 	}
 	return in;
 }
 
-static void bb_read_channel(uint8_t cmd, uint8_t raw[3])
+/* One 9-byte pipelined transfer, byte-identical to the Zephyr
+ * xpt2046 driver pattern (Z1, Z2, X, Y commands interleaved with
+ * conversion results). Differential mode (SER=0): 0xB3/0xC3/0xD3
+ * power-on, 0x90 Y power-off.
+ */
+static void bb_transfer9(bool sample_after_rise, uint8_t rx[9])
 {
+	static const uint8_t tx[9] = {
+		0xB3, 0x00, 0xC3, 0x00, 0xD3, 0x00, 0x90, 0x00, 0x00,
+	};
+
 	gpio_pin_set_raw(bb_gpio0, BB_CS, 0);
 	k_busy_wait(2);
-	(void)bb_transfer_byte(cmd);
-	k_busy_wait(30); /* conversion time, clock idle low */
-	for (int j = 0; j < 3; j++) {
-		raw[j] = bb_transfer_byte(0x00);
+	for (int j = 0; j < 9; j++) {
+		rx[j] = bb_transfer_byte_phase(tx[j], sample_after_rise);
 	}
 	gpio_pin_set_raw(bb_gpio0, BB_CS, 1);
 	k_busy_wait(2);
+}
+
+static uint16_t bb_convert(const uint8_t *buf, int idx)
+{
+	return (uint16_t)(((buf[idx] & 0x7f) << 5) | (buf[idx + 1] >> 3));
 }
 
 static int touch_bitbang_diagnostic_loop(void)
@@ -999,22 +1018,60 @@ static int touch_bitbang_diagnostic_loop(void)
 	gpio_pin_configure(bb_gpio0, BB_CS, GPIO_OUTPUT_HIGH);
 	gpio_pin_configure(bb_gpio0, BB_MISO, GPIO_INPUT);
 	gpio_pin_configure(bb_gpio0, BB_IRQ, GPIO_INPUT);
+	/* Silence the Zephyr xpt2046 driver interrupt during bit-bang:
+	 * PENIRQ toggles during our measurement cycles and otherwise
+	 * floods the input queue with dropped-event warnings. The pin
+	 * level itself is still readable via gpio_pin_get_raw().
+	 */
+	gpio_pin_interrupt_configure(bb_gpio0, BB_IRQ, GPIO_INT_DISABLE);
 
-	printk("BITBANG DIAGNOSTIC: raw XPT2046 reads every 250 ms.\n");
-	printk("Tap corners/centre slowly - values should change with position.\n");
-	printk("Cmd X=0xD7 Y=0x97 Z1=0xB7, irq=1 means T_IRQ high (no touch).\n");
+	printk("BITBANG2 DIAGNOSTIC: prints ONLY while touching, once per position change.\n");
+	printk("Hold finger at a corner for ~2 s, then release. Repeat for other corners.\n");
+	printk("BB1 = sample after rising edge (mode 1), BB0 = sample before rising (mode 0, datasheet).\n");
+
+	int last_x = -1000, last_y = -1000;
 
 	while (1) {
-		uint8_t rawx[3], rawy[3], rawz[3];
+		uint8_t rx1[9], rx0[9];
+		int irq;
 
-		bb_read_channel(0xD7, rawx); /* X channel */
-		bb_read_channel(0x97, rawy); /* Y channel */
-		bb_read_channel(0xB7, rawz); /* Z1 (pressure) channel */
-		printk("BB irq=%d X=%02x%02x%02x Y=%02x%02x%02x Z1=%02x%02x%02x\n",
-		       gpio_pin_get_raw(bb_gpio0, BB_IRQ),
-		       rawx[0], rawx[1], rawx[2],
-		       rawy[0], rawy[1], rawy[2],
-		       rawz[0], rawz[1], rawz[2]);
+		bb_transfer9(true, rx1);
+		bb_transfer9(false, rx0);
+		irq = gpio_pin_get_raw(bb_gpio0, BB_IRQ);
+
+		/* Print only while touching (irq low) and only when the
+		 * decoded BB0 position has moved - keeps serial output
+		 * to a few lines per tap, easy to copy/paste.
+		 */
+		if (irq == 0) {
+			int x0 = bb_convert(rx0, 5);
+			int y0 = bb_convert(rx0, 7);
+			int dx = x0 - last_x;
+			int dy = y0 - last_y;
+
+			if (dx < 0) {
+				dx = -dx;
+			}
+			if (dy < 0) {
+				dy = -dy;
+			}
+			if (dx > 8 || dy > 8) {
+				printk("BB1 rx=%02x%02x%02x%02x%02x%02x%02x%02x%02x "
+				       "x=%u y=%u z=%u\n",
+				       rx1[0], rx1[1], rx1[2], rx1[3], rx1[4],
+				       rx1[5], rx1[6], rx1[7], rx1[8],
+				       bb_convert(rx1, 5), bb_convert(rx1, 7),
+				       bb_convert(rx1, 1) + 4096 - bb_convert(rx1, 3));
+				printk("BB0 rx=%02x%02x%02x%02x%02x%02x%02x%02x%02x "
+				       "x=%u y=%u z=%u\n",
+				       rx0[0], rx0[1], rx0[2], rx0[3], rx0[4],
+				       rx0[5], rx0[6], rx0[7], rx0[8],
+				       x0, y0,
+				       bb_convert(rx0, 1) + 4096 - bb_convert(rx0, 3));
+				last_x = x0;
+				last_y = y0;
+			}
+		}
 		k_msleep(250);
 	}
 	return 0;
